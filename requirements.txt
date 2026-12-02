@@ -1,4 +1,4 @@
-google-genai
+httpx
 openai
 python-dotenv
 rich
