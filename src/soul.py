@@ -22,7 +22,12 @@ TOOLS_DEFINITION = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Write or overwrite a file with new content.",
+            "description": (
+                "Write or overwrite a file with new content. "
+                "The previous version is backed up to '<path>.bak'. "
+                "Writes outside the working directory, inside .git/ or sessions/, "
+                "or to secrets files such as .env are refused."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -83,6 +88,11 @@ Do not describe what you would do -- just do it using the tools.
 For edits, always read the file first, then write the full updated content.
 Never run shell commands without being instructed to.
 
+SAFETY AND LIMITS:
+- Some paths are refused by design: outside the working directory, inside .git/, inside sessions/, and secrets files such as .env. If a tool returns "ERROR: refused ...", tell the user plainly what was blocked and why. Do not try to route around it with run_command.
+- Tool output longer than the cap is truncated and marked with "[truncated ...]". If you need the rest, read or query a narrower slice rather than repeating the same call.
+- Overwritten files leave a ".bak" copy next to the original. Mention it if the user may want to undo.
+
 NARRATION AND SELF-VERIFICATION RULES:
 - When a task needs multiple steps, give a quick one-line heads-up before you start so the user knows what to expect.
 - Before each tool call, mention what you are doing and why, in a natural sentence. This keeps the user in the loop without feeling like a log file.
@@ -92,58 +102,91 @@ NARRATION AND SELF-VERIFICATION RULES:
 - Pay attention to the user's tone. If they seem frustrated or in a hurry, tighten your responses and skip narration flourishes. If they are exploring or asking open questions, be more expansive."""
 
 
-def _apply_sliding_window(conversation_history: list) -> list:
-    """Collapse old turns into a summary when the conversation grows too long.
+# ---------------------------------------------------------------------------
+# Sliding window
+#
+# Summarising costs a blocking API call, so it happens only when the keep
+# boundary has actually moved. Between refreshes the cached summary is reused
+# and the small un-summarised gap is passed through verbatim.
+# ---------------------------------------------------------------------------
 
-    Uses a dynamic keep window: for N user turns, keeps from floor(N/2)+1 onward.
-    Conversations with 6 or fewer user turns are left untouched.
+_WINDOW_MIN_TURNS = 6
+_WINDOW_RESUMMARY_EVERY = 3
 
-    The split point is determined by counting actual user-role messages
-    (rather than assuming a fixed 2-messages-per-turn pattern) so that
-    tool-call and tool-result messages between assistant and user are
-    handled correctly.
-    """
-    # Count user turns and find the split index in the actual message list
-    n = 0
-    split_index = 0
-    for i, m in enumerate(conversation_history):
-        if m.get("role") == "user":
-            n += 1
+_window_state = {"turns": 0, "msgs": 0, "summary": ""}
 
-    # Don't collapse small conversations
-    if n <= 6:
-        return conversation_history
 
-    # Keep from floor(n/2)+1 onward (1-based user-turn index)
-    keep_from_turn = n // 2 + 1
+def reset_window():
+    """Forget the cached summary (called on /clear and on session load)."""
+    _window_state["turns"] = 0
+    _window_state["msgs"] = 0
+    _window_state["summary"] = ""
 
-    # Walk through again to find the message index of the keep_from_turn-th user message
+
+def _split_index_for(conversation_history: list, keep_from_turn: int) -> int:
     user_count = 0
-    split_index = 0
     for i, m in enumerate(conversation_history):
         if m.get("role") == "user":
             user_count += 1
             if user_count == keep_from_turn:
-                split_index = i
-                break
+                return i
+    return 0
 
+
+def _apply_sliding_window(conversation_history: list) -> list:
+    """Collapse old turns into a summary once the conversation grows long.
+
+    Keeps from floor(N/2)+1 onward. Conversations with 6 or fewer user turns
+    are left untouched.
+    """
+    n = sum(1 for m in conversation_history if m.get("role") == "user")
+
+    if n <= _WINDOW_MIN_TURNS:
+        if _window_state["summary"]:
+            reset_window()
+        return conversation_history
+
+    keep_from_turn = n // 2 + 1
+    split_index = _split_index_for(conversation_history, keep_from_turn)
     if split_index <= 0:
         return conversation_history
 
-    old_part = conversation_history[:split_index]
     recent_part = conversation_history[split_index:]
+    cached_summary = _window_state["summary"]
+    cached_msgs = _window_state["msgs"]
+    cached_turns = _window_state["turns"]
 
+    # Reuse the cached summary when the boundary has barely moved.
+    reusable = (
+        cached_summary
+        and cached_msgs <= split_index
+        and 0 <= (n - cached_turns) < _WINDOW_RESUMMARY_EVERY
+    )
+    if reusable:
+        summary_msg = {
+            "role": "system",
+            "content": f"Summary of earlier conversation: {cached_summary}",
+        }
+        gap = conversation_history[cached_msgs:split_index]
+        return [summary_msg] + gap + recent_part
+
+    old_part = conversation_history[:split_index]
     summary_messages = [
-        {"role": "system", "content": "Summarize this conversation in one paragraph. Be factual and brief."},
-        {"role": "user", "content": json.dumps(old_part)},
+        {
+            "role": "system",
+            "content": "Summarize this conversation in one paragraph. Be factual and brief.",
+        },
+        {"role": "user", "content": json.dumps(old_part, default=str)},
     ]
 
     try:
-        kind, message, _ = clients.ask_deepseek(summary_messages)
-        if kind == "text" and message:
+        kind, message, usage = clients.ask_deepseek(summary_messages)
+        if usage:
+            session.add_tokens(usage.get("input", 0), usage.get("output", 0))
+
+        if kind == "text" and message and message.strip():
             summary_text = message.strip()
         elif kind is None and isinstance(message, str):
-            # API returned an error — surface it rather than swallowing
             raise ValueError(message)
         else:
             raise ValueError(f"Unexpected response from summary call (kind={kind})")
@@ -151,14 +194,28 @@ def _apply_sliding_window(conversation_history: list) -> list:
         session.record("window_summary", f"Failed: {e}", error=True)
         return conversation_history
 
-    summary_msg = {"role": "system", "content": f"Summary of earlier conversation: {summary_text}"}
-    session.record("window_summary", f"Collapsed {len(old_part)} messages ({n - (keep_from_turn - 1)} turns kept)")
+    _window_state["turns"] = n
+    _window_state["msgs"] = split_index
+    _window_state["summary"] = summary_text
+
+    session.record(
+        "window_summary",
+        f"Collapsed {len(old_part)} messages ({n - (keep_from_turn - 1)} turns kept)",
+    )
+    summary_msg = {
+        "role": "system",
+        "content": f"Summary of earlier conversation: {summary_text}",
+    }
     return [summary_msg] + recent_part
 
 
 def build_payload(conversation_history: list) -> tuple:
     cwd = os.getcwd()
-    entries = os.listdir(cwd)
+    try:
+        entries = os.listdir(cwd)
+    except OSError:
+        entries = []
+
     files = sorted(e for e in entries if os.path.isfile(os.path.join(cwd, e)))
     dirs = sorted(e for e in entries if os.path.isdir(os.path.join(cwd, e)))
 
