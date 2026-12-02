@@ -1,15 +1,27 @@
 import re
 import shutil
-import sys
 import readchar
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
-from rich.text import Text
 from rich import box
 
 
-
 console = Console()
+
+
+# ---------------------------------------------------------------------------
+# Single-key reading with Ctrl+C treated as "cancel" rather than a crash
+# ---------------------------------------------------------------------------
+
+def _safe_readkey():
+    """Return a lowercased key, or None if the read was interrupted."""
+    try:
+        return readchar.readkey().lower()
+    except KeyboardInterrupt:
+        return None
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -41,7 +53,6 @@ _ACTION_STYLES = {
 }
 
 
-
 # ---------------------------------------------------------------------------
 # Diff display
 # ---------------------------------------------------------------------------
@@ -63,10 +74,10 @@ def show_diff(diff: list, action: str = "write"):
                 new_line = int(match.group(2))
             continue
         if line.startswith("-"):
-            lines.append(f"[bold red]{old_line:>4} - {line[1:]}[/bold red]")
+            lines.append(f"[bold red]{old_line:>4} - {escape(line[1:])}[/bold red]")
             old_line += 1
         elif line.startswith("+"):
-            lines.append(f"[bold green]{new_line:>4} + {line[1:]}[/bold green]")
+            lines.append(f"[bold green]{new_line:>4} + {escape(line[1:])}[/bold green]")
             new_line += 1
         else:
             old_line += 1
@@ -92,27 +103,59 @@ def show_diff(diff: list, action: str = "write"):
 
 def show_action(label: str, detail: str = ""):
     style = _ACTION_STYLES.get(label, "bold cyan")
-    detail_str = f" [dim]{detail}[/dim]" if detail else ""
+    detail_str = f" [dim]{escape(str(detail))}[/dim]" if detail else ""
     # Subtle indent so actions nest visually under the assistant's response
     console.print(f"  [{style}]{label}[/{style}]{detail_str}")
 
 
 def show_result(output: str):
-    console.print(Panel(f"[dim]{output}[/dim]", border_style="dim", padding=(0, 1)))
+    # Tool output is arbitrary text: escape it so Rich never mistakes a
+    # bracket sequence in it for markup (findstr output is the classic case).
+    text = "" if output is None else str(output)
+    console.print(Panel(f"[dim]{escape(text)}[/dim]", border_style="dim", padding=(0, 1)))
 
 
 def confirm_command(cmd: str) -> str:
-    console.print(f"\n[bold yellow]  About to run:[/bold yellow] [white]{cmd}[/white]")
+    """Ask whether to run a shell command.
+
+    Returns "y", "n", or ("e", edited_command).
+    """
+    console.print(f"\n[bold yellow]  About to run:[/bold yellow] [white]{escape(cmd)}[/white]")
     console.print("[dim]  [Y] Run   [N] Skip   [E] Edit[/dim]  ", end="")
     while True:
-        key = readchar.readkey().lower()
+        key = _safe_readkey()
+        if key is None:
+            console.print("[bold red]N[/bold red]")
+            return "n"
         if key == "y":
             console.print("[bold green]Y[/bold green]")
             return "y"
-        elif key == "n":
+        if key == "n":
             console.print("[bold red]N[/bold red]")
             return "n"
-        elif key == "e":
+        if key == "e":
             console.print("[bold yellow]E[/bold yellow]")
-            edited = console.input(f"  [bold yellow]Edit command:[/bold yellow] ")
+            try:
+                edited = console.input("  [bold yellow]Edit command:[/bold yellow] ")
+            except (KeyboardInterrupt, EOFError):
+                console.print("[bold red]N[/bold red]")
+                return "n"
             return ("e", edited.strip())
+
+
+def confirm_write(diff: list, path: str) -> bool:
+    """Opt-in gate before a file write (enabled by TZAK_CONFIRM_WRITES=1)."""
+    console.print(f"\n[bold yellow]  About to write:[/bold yellow] [white]{escape(str(path))}[/white]")
+    show_diff(diff)
+    console.print("[dim]  [Y] Write   [N] Skip[/dim]  ", end="")
+    while True:
+        key = _safe_readkey()
+        if key is None:
+            console.print("[bold red]N[/bold red]")
+            return False
+        if key == "y":
+            console.print("[bold green]Y[/bold green]")
+            return True
+        if key == "n":
+            console.print("[bold red]N[/bold red]")
+            return False
