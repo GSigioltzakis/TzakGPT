@@ -4,6 +4,7 @@ __pycache__/
 
 desktop.ini
 src/sessions/
+*.bak
 
 # Local-only dev tooling (not for distribution)
 scripts/
